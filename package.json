@@ -1,0 +1,16 @@
+{
+  "name": "sitrepgo-relawan-mdmc",
+  "version": "1.0.49",
+  "description": "sitrepGO! Relawan-MDMC - LRB-MDMC Kota Pekalongan",
+  "private": true,
+  "scripts": {
+    "sync": "npx cap sync android"
+  },
+  "dependencies": {
+    "@capacitor/core": "^6.1.2",
+    "@capacitor/android": "^6.1.2"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^6.1.2"
+  }
+}
