@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "117117681100",
+    "project_id": "sitrepgo-mdmc",
+    "storage_bucket": "sitrepgo-mdmc.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:117117681100:android:d300cea4de315575793169",
+        "android_client_info": {
+          "package_name": "id.mdmc.pekalongan.sitrepgo"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBoC6EY246m4m5iKGQ7mN6OW3j2XQN95IM"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
