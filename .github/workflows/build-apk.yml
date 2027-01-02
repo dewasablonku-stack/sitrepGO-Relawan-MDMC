@@ -1,0 +1,552 @@
+name: Build Android APK (sitrepGO! Relawan-MDMC)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configure pre-installed Android SDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMGR="$(command -v sdkmanager || ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n1)"
+          if [ -n "$SDKMGR" ]; then
+            yes | "$SDKMGR" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+            "$SDKMGR" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-34" "build-tools;34.0.0" || true
+          fi
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Generate Android project (Capacitor)
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+
+      - name: Auto-increment Android versionCode & versionName
+        env:
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 - << 'PY'
+          import os, re
+          path = "android/app/build.gradle"
+          with open(path, "r", encoding="utf-8") as f:
+              gradle = f.read()
+          run_num = int(os.environ.get("RUN_NUMBER", "1"))
+          ver_name = f"1.0.{run_num}"
+          gradle, c1 = re.subn(r'versionCode\s+\d+', f'versionCode {run_num}', gradle, count=1)
+          gradle, c2 = re.subn(r'versionName\s+"[^"]+"', f'versionName "{ver_name}"', gradle, count=1)
+          assert c1 == 1 and c2 == 1, f"Failed to patch build.gradle (c1={c1}, c2={c2})"
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(gradle)
+          print(f"Updated APK version -> versionCode={run_num}, versionName={ver_name}")
+          PY
+
+      - name: Apply custom launcher icons & background color
+        run: |
+          if [ -d "android-icons" ]; then
+            cp -rf android-icons/* android/app/src/main/res/
+          fi
+          BG_XML="android/app/src/main/res/values/ic_launcher_background.xml"
+          mkdir -p "$(dirname "$BG_XML")"
+          cat > "$BG_XML" << 'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#000000</color>
+          </resources>
+          XML
+
+      - name: Ensure Android permissions (GPS, Camera, Storage, Internet)
+        run: |
+          python3 - << 'PY'
+          path = "android/app/src/main/AndroidManifest.xml"
+          with open(path, "r", encoding="utf-8") as f:
+              xml = f.read()
+          perms = [
+              '<uses-permission android:name="android.permission.INTERNET" />',
+              '<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />',
+              '<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />',
+              '<uses-permission android:name="android.permission.CAMERA" />',
+              '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+              '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
+              '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />',
+          ]
+          missing = [p for p in perms if p.split('"')[1] not in xml]
+          if missing:
+              insert = "\n    ".join(missing) + "\n"
+              xml = xml.replace("</manifest>", f"    {insert}</manifest>", 1)
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(xml)
+          PY
+
+      - name: Copy Firebase google-services.json
+        run: |
+          if [ -f "android-config/google-services.json" ]; then
+            cp android-config/google-services.json android/app/google-services.json
+            echo "Copied android-config/google-services.json -> android/app/google-services.json"
+          elif [ -f "google-services.json" ]; then
+            cp google-services.json android/app/google-services.json
+            echo "Copied google-services.json -> android/app/google-services.json"
+          else
+            echo "::warning::google-services.json not found (OneSignal FCM push requires this file)."
+          fi
+
+      - name: Setup Native Android Inline Reply (RemoteInput)
+        run: |
+          python3 - << 'PY'
+          import os, re
+
+          pkg_dir = "android/app/src/main/java/id/mdmc/pekalongan/sitrepgo"
+          os.makedirs(pkg_dir, exist_ok=True)
+
+          ext_java = r'''package id.mdmc.pekalongan.sitrepgo;
+
+          import android.app.PendingIntent;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.graphics.BitmapShader;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Matrix;
+          import android.graphics.Paint;
+          import android.graphics.PorterDuff;
+          import android.graphics.RectF;
+          import android.graphics.Shader;
+          import android.graphics.drawable.Drawable;
+          import androidx.core.content.ContextCompat;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import android.os.Build;
+          import androidx.annotation.Keep;
+          import androidx.core.app.NotificationCompat;
+          import androidx.core.app.RemoteInput;
+          import com.onesignal.notifications.IDisplayableMutableNotification;
+          import com.onesignal.notifications.INotificationReceivedEvent;
+          import com.onesignal.notifications.INotificationServiceExtension;
+          import org.json.JSONObject;
+
+          @Keep
+          public class SitrepNotificationExtension implements INotificationServiceExtension {
+              public static final String KEY_REPLY_TEXT = "sitrepgo_reply_text";
+              public static final String EXTRA_ACTION = "sitrepgo_action";
+              public static final String EXTRA_PEER_ID = "sitrepgo_peer_id";
+              public static final String EXTRA_PEER_NAMA = "sitrepgo_peer_nama";
+              public static final String EXTRA_NOTIF_ID = "sitrepgo_notif_id";
+
+              @Override
+              public void onNotificationReceived(INotificationReceivedEvent event) {
+                  IDisplayableMutableNotification notif = event.getNotification();
+                  JSONObject data = notif.getAdditionalData();
+                  if (data == null) return;
+                  String type = data.optString("type", "");
+                  if (!"dm".equals(type)) return;
+
+                  final Context ctx = event.getContext();
+                  final String peerId = data.optString("peerId", "");
+                  final String peerNama = data.optString("peerNama", "Relawan");
+                  final String bodyText = notif.getBody() != null ? notif.getBody() : "";
+                  final int notifId = notif.getAndroidNotificationId();
+
+                  int mutFlag = PendingIntent.FLAG_UPDATE_CURRENT |
+                          (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ? PendingIntent.FLAG_MUTABLE : 0);
+                  int immFlag = PendingIntent.FLAG_UPDATE_CURRENT |
+                          (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+
+                  int baseReq = Math.abs((peerId + ":" + notifId).hashCode());
+                  if (baseReq > 2000000000) baseReq = baseReq % 2000000000;
+
+                  Intent replyIntent = new Intent(ctx, SitrepReplyReceiver.class);
+                  replyIntent.setAction("id.mdmc.pekalongan.sitrepgo.ACTION_REPLY");
+                  replyIntent.putExtra(EXTRA_ACTION, "reply");
+                  replyIntent.putExtra(EXTRA_PEER_ID, peerId);
+                  replyIntent.putExtra(EXTRA_PEER_NAMA, peerNama);
+                  replyIntent.putExtra(EXTRA_NOTIF_ID, notifId);
+                  PendingIntent replyPi = PendingIntent.getBroadcast(ctx, baseReq + 1, replyIntent, mutFlag);
+
+                  RemoteInput remoteInput = new RemoteInput.Builder(KEY_REPLY_TEXT)
+                          .setLabel("Balas " + peerNama + "...")
+                          .build();
+                  NotificationCompat.Action replyAction = new NotificationCompat.Action.Builder(
+                          android.R.drawable.ic_menu_send, "Balas", replyPi)
+                          .addRemoteInput(remoteInput)
+                          .setAllowGeneratedReplies(true)
+                          .build();
+
+                  Intent readIntent = new Intent(ctx, SitrepReplyReceiver.class);
+                  readIntent.setAction("id.mdmc.pekalongan.sitrepgo.ACTION_MARK_READ");
+                  readIntent.putExtra(EXTRA_ACTION, "mark_read");
+                  readIntent.putExtra(EXTRA_PEER_ID, peerId);
+                  readIntent.putExtra(EXTRA_PEER_NAMA, peerNama);
+                  readIntent.putExtra(EXTRA_NOTIF_ID, notifId);
+                  PendingIntent readPi = PendingIntent.getBroadcast(ctx, baseReq + 2, readIntent, immFlag);
+
+                  NotificationCompat.Action readAction = new NotificationCompat.Action.Builder(
+                          android.R.drawable.ic_menu_view, "Tandai sudah dibaca", readPi)
+                          .build();
+
+                  final String senderAvatar = data.optString("senderAvatar", "");
+                  final Bitmap avatarBadge = buildAvatarWithBadge(ctx, senderAvatar);
+
+                  notif.setExtender(builder -> {
+                      builder.clearActions()
+                             .setColor(0xFFEA580C)
+                             .setStyle(new NotificationCompat.BigTextStyle().bigText(bodyText))
+                             .setOnlyAlertOnce(false)
+                             .addAction(replyAction)
+                             .addAction(readAction);
+                      if (avatarBadge != null) {
+                          builder.setLargeIcon(avatarBadge);
+                      }
+                      return builder;
+                  });
+              }
+
+              private Bitmap buildAvatarWithBadge(Context ctx, String avatarUrl) {
+                  if (avatarUrl == null || avatarUrl.trim().isEmpty()) return null;
+                  HttpURLConnection conn = null;
+                  InputStream is = null;
+                  try {
+                      String targetUrl = avatarUrl.trim();
+                      for (int redir = 0; redir < 4; redir++) {
+                          conn = (HttpURLConnection) new URL(targetUrl).openConnection();
+                          conn.setConnectTimeout(4500);
+                          conn.setReadTimeout(4500);
+                          conn.setInstanceFollowRedirects(true);
+                          conn.setRequestProperty("User-Agent", "Mozilla/5.0 sitrepGO-Android");
+                          conn.connect();
+                          int code = conn.getResponseCode();
+                          if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                              String loc = conn.getHeaderField("Location");
+                              conn.disconnect();
+                              conn = null;
+                              if (loc == null || loc.isEmpty()) return null;
+                              targetUrl = loc;
+                              continue;
+                          }
+                          if (code < 200 || code >= 300) return null;
+                          break;
+                      }
+                      if (conn == null) return null;
+                      is = conn.getInputStream();
+                      Bitmap raw = BitmapFactory.decodeStream(is);
+                      if (raw == null) return null;
+
+                      final int size = 192;
+                      Bitmap out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+                      Canvas canvas = new Canvas(out);
+
+                      // 1. Foto profil pengirim berbentuk lingkaran (center crop)
+                      float scale = Math.max((float) size / raw.getWidth(), (float) size / raw.getHeight());
+                      float dx = (size - raw.getWidth() * scale) * 0.5f;
+                      float dy = (size - raw.getHeight() * scale) * 0.5f;
+                      Matrix matrix = new Matrix();
+                      matrix.setScale(scale, scale);
+                      matrix.postTranslate(dx, dy);
+                      BitmapShader shader = new BitmapShader(raw, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+                      shader.setLocalMatrix(matrix);
+                      Paint imgPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+                      imgPaint.setShader(shader);
+                      float r = size * 0.5f;
+                      canvas.drawCircle(r, r, r, imgPaint);
+
+                      // 2. Lencana kotak oranye (#EA580C) bersudut membulat TANPA border putih
+                      int badgeSize = 62;
+                      float bx = size - badgeSize;
+                      float by = size - badgeSize;
+                      RectF badgeRect = new RectF(bx, by, bx + badgeSize, by + badgeSize);
+                      Paint badgePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                      badgePaint.setColor(0xFFEA580C);
+                      canvas.drawRoundRect(badgeRect, 14f, 14f, badgePaint);
+
+                      // 3. Siluet maskot putih asli (ic_stat_onesignal_default) di tengah kotak oranye
+                      int resId = ctx.getResources().getIdentifier("ic_stat_onesignal_default", "drawable", ctx.getPackageName());
+                      if (resId != 0) {
+                          Drawable mascot = ContextCompat.getDrawable(ctx, resId);
+                          if (mascot != null) {
+                              Drawable d = mascot.mutate();
+                              d.setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN);
+                              int pad = 11;
+                              d.setBounds((int) bx + pad, (int) by + pad, (int) (bx + badgeSize) - pad, (int) (by + badgeSize) - pad);
+                              d.draw(canvas);
+                          }
+                      }
+                      return out;
+                  } catch (Throwable t) {
+                      return null;
+                  } finally {
+                      try { if (is != null) is.close(); } catch (Exception ignored) {}
+                      try { if (conn != null) conn.disconnect(); } catch (Exception ignored) {}
+                  }
+              }
+          }
+          '''
+
+          recv_java = r'''package id.mdmc.pekalongan.sitrepgo;
+
+          import android.app.Notification;
+          import android.app.NotificationManager;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.service.notification.StatusBarNotification;
+          import androidx.annotation.Keep;
+          import androidx.core.app.NotificationCompat;
+          import androidx.core.app.RemoteInput;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+          import org.json.JSONObject;
+
+          @Keep
+          public class SitrepReplyReceiver extends BroadcastReceiver {
+              private static final String DEFAULT_API_URL = "https://script.google.com/macros/s/AKfycby9BIj3XFmcKtckdNp8muDGEMrswZug0WhZ5VN0K05teC5OmzQ5pC2H2O-N8MvsY1pk/exec";
+
+              @Override
+              public void onReceive(final Context context, final Intent intent) {
+                  final String action = intent.getStringExtra(SitrepNotificationExtension.EXTRA_ACTION);
+                  final String peerId = intent.getStringExtra(SitrepNotificationExtension.EXTRA_PEER_ID);
+                  final String peerNama = intent.getStringExtra(SitrepNotificationExtension.EXTRA_PEER_NAMA);
+                  final int notifId = intent.getIntExtra(SitrepNotificationExtension.EXTRA_NOTIF_ID, 0);
+
+                  final SharedPreferences sp = context.getSharedPreferences("sitrepgo_push", Context.MODE_PRIVATE);
+                  final String apiUrl = sp.getString("apiUrl", DEFAULT_API_URL);
+                  final String myId = sp.getString("myId", "");
+                  final String myNama = sp.getString("myNama", "Relawan");
+                  final String myRole = sp.getString("myRole", "Relawan");
+
+                  final NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+
+                  if ("mark_read".equals(action)) {
+                      cancelMatchingNotification(nm, notifId, peerNama);
+                      if (myId.isEmpty() || peerId == null || peerId.isEmpty()) return;
+                      final PendingResult pr = goAsync();
+                      new Thread(() -> {
+                          try {
+                              JSONObject body = new JSONObject();
+                              body.put("action", "markDmRead");
+                              JSONObject payload = new JSONObject();
+                              payload.put("userId", myId);
+                              payload.put("peerId", peerId);
+                              payload.put("userNama", myNama);
+                              payload.put("peerNama", peerNama != null ? peerNama : "");
+                              body.put("payload", payload);
+                              postJson(apiUrl, body.toString());
+                          } catch (Exception ignored) {
+                          } finally {
+                              pr.finish();
+                          }
+                      }).start();
+                      return;
+                  }
+
+                  if ("reply".equals(action)) {
+                      Bundle remote = RemoteInput.getResultsFromIntent(intent);
+                      CharSequence cs = remote != null ? remote.getCharSequence(SitrepNotificationExtension.KEY_REPLY_TEXT) : null;
+                      final String replyText = cs != null ? cs.toString().trim() : "";
+                      // Segera tutup notifikasi agar animasi loading RemoteInput langsung berhenti (mencegah stuck karena tag OneSignal / timeout goAsync)
+                      cancelMatchingNotification(nm, notifId, peerNama);
+                      if (replyText.isEmpty() || myId.isEmpty() || peerId == null || peerId.isEmpty()) {
+                          return;
+                      }
+                      final PendingResult pr = goAsync();
+                      new Thread(() -> {
+                          boolean ok = false;
+                          try {
+                              JSONObject body = new JSONObject();
+                              body.put("action", "sendDm");
+                              JSONObject payload = new JSONObject();
+                              payload.put("FromID", myId);
+                              payload.put("FromNama", myNama);
+                              payload.put("FromRole", myRole);
+                              payload.put("ToID", peerId);
+                              payload.put("ToNama", peerNama != null ? peerNama : "Relawan");
+                              payload.put("ToRole", "Relawan");
+                              payload.put("Pesan", replyText);
+                              body.put("payload", payload);
+                              int code = postJson(apiUrl, body.toString());
+                              ok = (code >= 200 && code < 400);
+                          } catch (Exception ignored) {
+                          } finally {
+                              if (!ok && nm != null) {
+                                  int errId = notifId != 0 ? notifId : Math.abs((peerId + "_err").hashCode());
+                                  NotificationCompat.Builder b = new NotificationCompat.Builder(context, "onesignal_default_channel")
+                                          .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                                          .setContentTitle("Gagal mengirim balasan")
+                                          .setContentText("Buka aplikasi untuk mencoba ulang.")
+                                          .setAutoCancel(true);
+                                  nm.notify(errId, b.build());
+                              }
+                              pr.finish();
+                          }
+                      }).start();
+                  }
+              }
+
+              private void cancelMatchingNotification(NotificationManager nm, int notifId, String peerNama) {
+                  if (nm == null) return;
+                  if (notifId != 0) {
+                      try { nm.cancel(notifId); } catch (Exception ignored) {}
+                  }
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                      try {
+                          StatusBarNotification[] active = nm.getActiveNotifications();
+                          if (active != null) {
+                              String nameLower = peerNama != null ? peerNama.trim().toLowerCase() : "";
+                              for (StatusBarNotification sbn : active) {
+                                  boolean matchId = (notifId != 0 && sbn.getId() == notifId);
+                                  boolean matchTitle = false;
+                                  if (!nameLower.isEmpty() && sbn.getNotification() != null && sbn.getNotification().extras != null) {
+                                      CharSequence titleCs = sbn.getNotification().extras.getCharSequence(Notification.EXTRA_TITLE);
+                                      if (titleCs != null && titleCs.toString().toLowerCase().contains(nameLower)) {
+                                          matchTitle = true;
+                                      }
+                                  }
+                                  if (matchId || matchTitle) {
+                                      nm.cancel(sbn.getTag(), sbn.getId());
+                                  }
+                              }
+                          }
+                      } catch (Exception ignored) {}
+                  }
+              }
+
+              private int postJson(String urlStr, String jsonBody) throws Exception {
+                  URL url = new URL(urlStr);
+                  HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                  conn.setRequestMethod("POST");
+                  conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                  conn.setDoOutput(true);
+                  conn.setInstanceFollowRedirects(false);
+                  conn.setConnectTimeout(15000);
+                  conn.setReadTimeout(15000);
+                  try (OutputStream os = conn.getOutputStream()) {
+                      os.write(jsonBody.getBytes(StandardCharsets.UTF_8));
+                  }
+                  int code = conn.getResponseCode();
+                  if (code == 301 || code == 302 || code == 303 || code == 307) {
+                      String loc = conn.getHeaderField("Location");
+                      conn.disconnect();
+                      if (loc != null && !loc.isEmpty()) {
+                          HttpURLConnection conn2 = (HttpURLConnection) new URL(loc).openConnection();
+                          conn2.setRequestMethod("GET");
+                          conn2.setConnectTimeout(15000);
+                          conn2.setReadTimeout(15000);
+                          int code2 = conn2.getResponseCode();
+                          conn2.disconnect();
+                          return code2;
+                      }
+                  }
+                  conn.disconnect();
+                  return code;
+              }
+          }
+          '''
+
+          with open(os.path.join(pkg_dir, "SitrepNotificationExtension.java"), "w", encoding="utf-8") as f:
+              f.write("\n".join(line[10:] if line.startswith("          ") else line for line in ext_java.splitlines()) + "\n")
+
+          with open(os.path.join(pkg_dir, "SitrepReplyReceiver.java"), "w", encoding="utf-8") as f:
+              f.write("\n".join(line[10:] if line.startswith("          ") else line for line in recv_java.splitlines()) + "\n")
+
+          # Inject JavascriptInterface into MainActivity.java so web app syncs current user for background reply
+          main_path = os.path.join(pkg_dir, "MainActivity.java")
+          if os.path.exists(main_path):
+              with open(main_path, "r", encoding="utf-8") as f:
+                  ma = f.read()
+              if "SitrepNative" not in ma:
+                  bridge_code = '''
+              @Override
+              public void onStart() {
+                  super.onStart();
+                  try {
+                      if (getBridge() != null && getBridge().getWebView() != null) {
+                          getBridge().getWebView().addJavascriptInterface(new Object() {
+                              @android.webkit.JavascriptInterface
+                              public void saveAuth(String myId, String myNama, String myRole, String apiUrl) {
+                                  android.content.SharedPreferences.Editor ed = getSharedPreferences("sitrepgo_push", MODE_PRIVATE).edit();
+                                  ed.putString("myId", myId != null ? myId : "");
+                                  ed.putString("myNama", myNama != null ? myNama : "Relawan");
+                                  ed.putString("myRole", myRole != null ? myRole : "Relawan");
+                                  if (apiUrl != null && !apiUrl.isEmpty()) ed.putString("apiUrl", apiUrl);
+                                  ed.apply();
+                              }
+                              @android.webkit.JavascriptInterface
+                              public void clearAuth() {
+                                  getSharedPreferences("sitrepgo_push", MODE_PRIVATE).edit().clear().apply();
+                              }
+                          }, "SitrepNative");
+                      }
+                  } catch (Exception ignored) {}
+              }
+          '''
+                  idx = ma.rfind("}")
+                  if idx != -1:
+                      ma = ma[:idx] + bridge_code + "\n}\n"
+                      with open(main_path, "w", encoding="utf-8") as f:
+                          f.write(ma)
+
+          # Register NotificationServiceExtension + BroadcastReceiver in AndroidManifest.xml
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              xml = f.read()
+          add_xml = ""
+          if "com.onesignal.NotificationServiceExtension" not in xml:
+              add_xml += '        <meta-data android:name="com.onesignal.NotificationServiceExtension" android:value="id.mdmc.pekalongan.sitrepgo.SitrepNotificationExtension" />\n'
+          if "com.onesignal.NotificationAccentColor.DEFAULT" not in xml:
+              add_xml += '        <meta-data android:name="com.onesignal.NotificationAccentColor.DEFAULT" android:value="FFEA580C" />\n'
+          if "SitrepReplyReceiver" not in xml:
+              add_xml += '        <receiver android:name="id.mdmc.pekalongan.sitrepgo.SitrepReplyReceiver" android:exported="false" />\n'
+          if add_xml:
+              xml = xml.replace("</application>", add_xml + "    </application>", 1)
+              with open(manifest_path, "w", encoding="utf-8") as f:
+                  f.write(xml)
+          print("Native RemoteInput files & manifest configured successfully!")
+          PY
+
+      - name: Sync web assets to Android
+        run: npx cap sync android
+
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Rename APK output
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk sitrepGO-Relawan-MDMC.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sitrepGO-Relawan-MDMC-APK
+          path: sitrepGO-Relawan-MDMC.apk
+          retention-days: 30
